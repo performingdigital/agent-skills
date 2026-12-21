@@ -24,6 +24,42 @@ Leggi le istruzioni locali, `.github/workflows/`, `.deploy/`, Dockerfile, `.dock
 - **Con staging:** ogni merge genera una build. `STAGING_AUTO_DEPLOY=true` abilita il deploy automatico; altrimenti mantieni lo staging corrente e consenti la selezione manuale. Produzione manuale autorizzata: recupera e fissa automaticamente SHA e digest da staging all’avvio del job, mostra le PR incluse rispetto alla produzione, esegui publish una sola volta prima del deploy di produzione, poi promuovi lo stesso digest anche se lo staging cambia. Non ricompilare.
 - Se la politica non è chiara, chiedi quale flusso usare. Non creare ambienti fittizi. Configura GitHub Environments per gli ambienti effettivi, con branch ammessi, secret dedicati, storico e revisori dove supportati. Un trigger manuale non equivale a una seconda approvazione.
 
+### Scegli i template
+
+Leggi i file relativi a questa skill, non alla directory corrente. Sono esempi completi da adattare, non workflow da attivare senza verifica. Copia nella repository applicativa solo la variante scelta:
+
+| Progetto | Sorgente | Destinazione |
+|---|---|---|
+| Senza staging | [production-direct.yml](templates/production-direct.yml) | `.github/workflows/production.yml` |
+| Con staging | [staging.yml](templates/staging.yml) | `.github/workflows/staging.yml` |
+| Con staging | [production.yml](templates/production.yml) | `.github/workflows/production.yml` |
+
+Non abilitare insieme le due varianti di produzione. I nomi dei file e del job `Stage <digest>` servono alla verifica della provenienza. Mantieni i controlli CI sulle PR separati dal rilascio. Non applicare le convenzioni Performing Digital a infrastrutture diverse senza adattamento.
+
+### Migrare un progetto esistente
+
+1. **Inventario.** Aggiorna i riferimenti remoti. Registra branch predefinito, SHA esclusivi, PR, workflow e trigger, versione e digest effettivi nei cluster, revisione Helm e percorso di ripristino. Se la copia locale è indietro, analizza i file remoti aggiornati. Non sovrascrivere lavoro locale.
+2. **Compatibilità.** Confronta la action in uso e la v3. Per v1 controlla i prerequisiti Gateway API del chart e gli override prima di aggiornare. Verifica build, dotenvx, migrazioni retrocompatibili, immagine e versione runtime. Se sono necessari due build diverse per staging e produzione, risolvi prima questa dipendenza.
+3. **Preparazione.** Scegli la variante, configura gli accessi sotto indicati, conserva i passi di build del progetto e rimuovi i trigger sostituiti nella stessa PR. Confronta `helm template` con i manifest correnti evitando di stampare Secret. Esegui `actionlint` sui file finali e i test del progetto. Non avviare un deploy reale per provare la sintassi.
+4. **Transizione.** Concorda una finestra di rilascio. Verifica che il push o rename non possa avviare due pipeline. Consolida i branch secondo la sezione 2, tenendo un riferimento recuperabile agli SHA precedenti. Prima di attivare la produzione diretta, conferma che tutto il codice integrato sia rilasciabile.
+5. **Primo ciclo.** Con staging, verifica il primo rollout, l'assenza di una nuova release e i flussi applicativi. Se la produzione precedente usa tag senza digest, identifica e registra manualmente la versione precedente: il confronto automatico non è disponibile. Prova il ripristino in staging. Senza staging pianifica la verifica immediata dopo il merge.
+6. **Chiusura.** Dopo autorizzazione, verifica l'intero ciclo fino al pod (sezione 4). Conserva i riferimenti per il rollback. Solo dopo la verifica rimuovi risorse obsolete autorizzate e aggiorna le istruzioni del team. Riporta cosa è stato migrato, cosa resta manuale e quali verifiche mancano.
+
+### Avviare un nuovo progetto
+
+1. Crea o verifica `main` come default, protezioni, review, CODEOWNERS e CI. Non creare `develop` o `release`. Definisci se il merge autorizza il rilascio o richiede staging.
+2. Prepara Dockerfile, .dockerignore, endpoint di salute, readiness probe, gestione versione e valori Helm per ogni ambiente reale. Verifica namespace, registry pull secret, accessi e compatibilità cluster. Non copiare le credenziali da altri progetti.
+3. Configura gli input, installa la variante selezionata tramite PR e verifica il primo ciclo come ai punti 5–6. Solo per la prima promozione senza Deployment di produzione, controlla il nome e il namespace, autorizza `ALLOW_FIRST_DEPLOY=true`, poi rimuovila subito. Non usarla per aggirare errori di accesso.
+
+### Configurazione dei template
+
+- **Repository:** `APP_NAME` è il nome release Helm e immagine GHCR sotto `performingdigital`. I template presuppongono runner Ubuntu e Dockerfile autosufficiente; se necessario inserisci installazione dipendenze e build asset prima di build@v3. Escludi .git, secret e credenziali dal contesto.
+- **Autorizzazioni:** verifica accesso alla composite action privata, push GHCR e permessi sui tag e sulle release. I template usano GITHUB_TOKEN con permessi per job. Se le policy richiedono un token dedicato, adatta anche il token del checkout di publish. Non fornire accesso al cluster ai job di build o publish.
+- **GitHub Environments:** configura `KUBE_NAMESPACE` e i secret `KUBECONFIG` e `DOTENV_PRIVATE_KEY` per ciascun ambiente. La chiave serve per i file cifrati. Consenti solo main. In produzione manuale il via libera è il dispatch: eventuali reviewer sull'environment del deploy intervengono dopo publish. Se la policy richiede approvazione prima della pubblicazione, applicala prima di publish.
+- **Solo con staging:** imposta `STAGING_AUTO_DEPLOY=true` per il deploy automatico. Se disattivato, i push compilano soltanto. Actions → Staging → Run workflow su main risolve il digest del tag GHCR già costruito per lo SHA corrente, senza ricompilare. Se manca, verifica il job di build. Limita la scrittura dei tag SHA ai workflow autorizzati.
+- **Lettura per la promozione:** il job select usa le variabili repository `STAGING_NAMESPACE`, `PRODUCTION_NAMESPACE` (uguali ai rispettivi KUBE_NAMESPACE), `APP_DEPLOYMENT`, `APP_CONTAINER` e il secret `RELEASE_READ_KUBECONFIG` con solo get sui Deployment necessari. Il template presuppone stesso cluster e nomi uguali nei due namespace. Se diversi, adatta le letture prima dell'uso. Non riutilizzare i kubeconfig di scrittura.
+- **Contratto immagine:** il chart deve esporre `ghcr.io/performingdigital/<app>:sha-<sha>@sha256:<digest>`. Il template verifica il Deployment principale e un job staging riuscito per quello SHA e digest. Estendi i controlli agli altri workload critici. L'esito tecnico non sostituisce la verifica funzionale.
+
 ## 2. Branch e pull request
 
 Usa il branch di integrazione verificato, senza assumere `develop`. A migrazione completata `main` è l'unico branch permanente. Lavora su branch temporanei, evita push diretti, limita il commit ai file pertinenti. Per modifiche in un'altra repository con lavoro locale usa un worktree separato dalla base remota aggiornata.
@@ -59,6 +95,13 @@ La v3 è pubblicata. Prima di adottarla controlla il tag remoto e leggi i tre `a
 - **Publish:** mai per staging. Solo alla decisione di andare in produzione, prima del deploy. Il tag Git, la GitHub Release e il tag GHCR identificano la stessa versione. Non dedurre la versione online dall’ultima release: verifica ambiente e cluster.
 - **Retry:** separa build, publish e deploy in job con output SHA, digest e versione. Se publish fallisce, non distribuire. Se fallisce il deploy, ripeti solo quel job con gli stessi riferimenti (Re-run failed jobs), senza ricompilare o pubblicare nuovamente. Non sovrascrivere una produzione più recente.
 
+### Operazioni quotidiane
+
+- **Sviluppatore:** aggiorna main, crea un branch breve, prepara una PR rilasciabile con test, rischi e istruzioni di verifica. Dopo il merge segui la run corrispondente allo SHA, non semplicemente l'ultima.
+- **Con staging:** verifica che staging sia stabile e che non ci siano rilasci pendenti. Solo dopo i test apri Actions → Production → Run workflow → main → Run workflow. Nessun parametro. La versione selezionata è quella trovata all'avvio del job, non necessariamente quella visibile al clic: se staging sta cambiando, aspetta e rivalida prima di avviare Production.
+- **Se qualcosa fallisce:** build fallita → correggi il codice; staging fallito → non pubblicare; select fallito → verifica rollout, credenziali e provenienza; publish fallito → verifica tag e digest prima del retry; deploy fallito → ripeti solo il job fallito se la versione è ancora quella desiderata. Per tornare indietro usa la sezione 5.
+- **Controlli di accettazione:** nessuna release in staging; produzione già allineata → nessun nuovo tag o rollout; staging instabile o digest non verificabile → stop; promozione → stesso digest, una versione; retry del deploy → nessuna nuova versione.
+
 ## 4. Verifica del rilascio
 
 Distingui push, merge, CI, pubblicazione e stato reale del cluster. Per una verifica in sola lettura sostituisci i segnaposto con i riferimenti rilevati; non cambiare il contesto Kubernetes globale.
@@ -77,7 +120,7 @@ kubectl --context <contesto> -n <namespace> get events --field-selector type=War
 kubectl --context <contesto> -n <namespace> exec deploy/<app> -- head -1 /app/version.txt
 ```
 
-Per tag annotati confronta il commit dereferenziato `^{}` con lo SHA del run e il digest nel messaggio con quello GHCR e dei workload. Distingui digest dell'indice multiarch da quello della piattaforma del pod. Usa `exec` solo se autorizzato e se l'app usa quel file. Verifica pod pronti, restart recenti, eventi e, se disponibile, un health check applicativo. Non stampare secret o interi ambienti.
+Per tag annotati confronta il commit dereferenziato `^{}` con lo SHA selezionato dal job di promozione (nel dispatch lo SHA del run può essere diverso) o, in produzione diretta, con lo SHA del run e il digest nel messaggio con quello GHCR e dei workload. Distingui digest dell'indice multiarch da quello della piattaforma del pod. Usa `exec` solo se autorizzato e se l'app usa quel file. Verifica pod pronti, restart recenti, eventi e, se disponibile, un health check applicativo. Non stampare secret o interi ambienti.
 
 Riporta versione, SHA, esito e link del run, corrispondenza dei digest, anomalie e controlli non eseguiti. Se manca accesso al cluster non dichiarare verificata la produzione.
 
