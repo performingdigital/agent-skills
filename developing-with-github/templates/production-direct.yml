@@ -1,0 +1,81 @@
+name: Production
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  APP: ${{ vars.APP_NAME }}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.image.outputs.sha }}
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Prepare dependencies and assets here unless the Dockerfile builds them.
+      - id: image
+        uses: performingdigital/action-release/build@v3
+        with:
+          name: ${{ env.APP }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.build.outputs.sha }}
+      - name: Reject a superseded commit
+        run: test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+      - id: release
+        uses: performingdigital/action-release/publish@v3
+        with:
+          name: ${{ env.APP }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          sha: ${{ needs.build.outputs.sha }}
+          digest: ${{ needs.build.outputs.digest }}
+
+  deploy:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reject a superseded commit
+        run: test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+      - uses: performingdigital/action-release/deploy@v3
+        with:
+          name: ${{ env.APP }}
+          namespace: ${{ vars.KUBE_NAMESPACE }}
+          environment: production
+          sha: ${{ needs.build.outputs.sha }}
+          digest: ${{ needs.build.outputs.digest }}
+          version: ${{ needs.publish.outputs.version }}
+          kubeconfig: ${{ secrets.KUBECONFIG }}
+          dotenvx-private-key: ${{ secrets.DOTENV_PRIVATE_KEY }}
