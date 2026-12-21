@@ -21,7 +21,7 @@ gh api 'repos/{owner}/{repo}/environments' --jq '.environments[].name'
 Leggi le istruzioni locali, `.github/workflows/`, `.deploy/`, Dockerfile, `.dockerignore`, entrypoint e gestione della versione. Controlla trigger, ruleset, protezioni classiche, permessi, nomi dei secret e variabili, mai i valori. Un errore di accesso non dimostra l'assenza di configurazione. Non dedurre lo staging dal nome del progetto.
 
 - **Produzione diretta:** se prevista, mantieni `push` su `main` → build → publish → deploy automatico. Non introdurre staging, approvazioni o trigger manuali senza richiesta. Financial è un esempio, non il default globale.
-- **Con staging:** ogni merge genera una build. `STAGING_AUTO_DEPLOY=true` abilita il deploy automatico; altrimenti mantieni lo staging corrente e consenti la selezione manuale. Produzione manuale autorizzata: seleziona l’ultima build riuscita su main al momento dell’esecuzione, anche se non è mai stata distribuita in staging, mostra le PR incluse rispetto alla produzione, esegui publish una sola volta prima del deploy di produzione, poi promuovi lo stesso digest anche se lo staging cambia. Non ricompilare.
+- **Con staging:** il push su main pubblica l’immagine su GHCR. Il deploy in staging è facoltativo. Production parte manualmente e pubblica l’ultima build riuscita di main, non necessariamente la versione provata in staging. Se la policy richiede di promuovere soltanto versioni approvate, questa variante non basta.
 - Se la politica non è chiara, chiedi quale flusso usare. Non creare ambienti fittizi. Configura GitHub Environments per gli ambienti effettivi, con branch ammessi, secret dedicati, storico e revisori dove supportati. Un trigger manuale non equivale a una seconda approvazione.
 
 ### Scegli i template
@@ -34,7 +34,7 @@ Leggi i file relativi a questa skill, non alla directory corrente. Sono esempi c
 | Con staging | [staging.yml](templates/staging.yml) | `.github/workflows/staging.yml` |
 | Con staging | [production.yml](templates/production.yml) | `.github/workflows/production.yml` |
 
-Non abilitare insieme le due varianti di produzione. I nomi dei file, del job `Build` e dello step `Image <digest>` servono alla verifica della provenienza. Mantieni i controlli CI sulle PR separati dal rilascio. Non applicare le convenzioni Performing Digital a infrastrutture diverse senza adattamento.
+Non abilitare insieme le due varianti di produzione. Mantieni la CI sulle PR separata dal rilascio. Il template manuale richiede una v3 che scriva il tag `:main` e restituisca `sha`, `digest` e `version` da publish. Verifica prima questi requisiti e completa la prima build su main prima di avviare Production.
 
 ### Migrare un progetto esistente
 
@@ -42,14 +42,14 @@ Non abilitare insieme le due varianti di produzione. I nomi dei file, del job `B
 2. **Compatibilità.** Confronta la action in uso e la v3. Per v1 controlla i prerequisiti Gateway API del chart e gli override prima di aggiornare. Verifica build, dotenvx, migrazioni retrocompatibili, immagine e versione runtime. Se sono necessari due build diverse per staging e produzione, risolvi prima questa dipendenza.
 3. **Preparazione.** Scegli la variante, configura gli accessi sotto indicati, conserva i passi di build del progetto e rimuovi i trigger sostituiti nella stessa PR. Confronta `helm template` con i manifest correnti evitando di stampare Secret. Esegui `actionlint` sui file finali e i test del progetto. Non avviare un deploy reale per provare la sintassi.
 4. **Transizione.** Concorda una finestra di rilascio. Verifica che il push o rename non possa avviare due pipeline. Consolida i branch secondo la sezione 2, tenendo un riferimento recuperabile agli SHA precedenti. Prima di attivare la produzione diretta, conferma che tutto il codice integrato sia rilasciabile.
-5. **Primo ciclo.** Con staging, verifica il primo rollout, l'assenza di una nuova release e i flussi applicativi. Se la produzione precedente usa tag senza digest, identifica e registra manualmente la versione precedente: il confronto automatico non è disponibile. Prova il ripristino in staging. Senza staging pianifica la verifica immediata dopo il merge.
+5. **Primo ciclo.** Verifica in GHCR che `:main` e `:sha-<commit>` abbiano lo stesso digest. Con staging, verifica il primo rollout, l’assenza di una nuova release e i flussi applicativi. Prova il ripristino in staging. Senza staging pianifica la verifica immediata dopo il merge.
 6. **Chiusura.** Dopo autorizzazione, verifica l'intero ciclo fino al pod (sezione 4). Conserva i riferimenti per il rollback. Solo dopo la verifica rimuovi risorse obsolete autorizzate e aggiorna le istruzioni del team. Riporta cosa è stato migrato, cosa resta manuale e quali verifiche mancano.
 
 ### Avviare un nuovo progetto
 
 1. Crea o verifica `main` come default, protezioni, review, CODEOWNERS e CI. Non creare `develop` o `release`. Definisci se il merge autorizza il rilascio o richiede staging.
 2. Prepara Dockerfile, .dockerignore, endpoint di salute, readiness probe, gestione versione e valori Helm per ogni ambiente reale. Verifica namespace, registry pull secret, accessi e compatibilità cluster. Non copiare le credenziali da altri progetti.
-3. Configura gli input, installa la variante selezionata tramite PR e verifica il primo ciclo come ai punti 5–6. Solo per la prima promozione senza Deployment di produzione, controlla il nome e il namespace, autorizza `ALLOW_FIRST_DEPLOY=true`, poi rimuovila subito. Non usarla per aggirare errori di accesso.
+3. Controlla namespace e valori Helm, configura gli input e installa la variante selezionata tramite PR. Il primo deploy usa `helm upgrade --install`. Verifica il primo ciclo come ai punti 5–6.
 
 ### Configurazione dei template
 
@@ -57,8 +57,8 @@ Non abilitare insieme le due varianti di produzione. I nomi dei file, del job `B
 - **Autorizzazioni:** verifica accesso alla composite action privata, push GHCR e permessi sui tag e sulle release. I template usano GITHUB_TOKEN con permessi per job. Se le policy richiedono un token dedicato, adatta anche il token del checkout di publish. Non fornire accesso al cluster ai job di build o publish.
 - **GitHub Environments:** configura `KUBE_NAMESPACE` e i secret `KUBECONFIG` e `DOTENV_PRIVATE_KEY` per ciascun ambiente. La chiave serve per i file cifrati. Consenti solo main. In produzione manuale il via libera è il dispatch: eventuali reviewer sull'environment del deploy intervengono dopo publish. Se la policy richiede approvazione prima della pubblicazione, applicala prima di publish.
 - **Solo con staging:** imposta `STAGING_AUTO_DEPLOY=true` per il deploy automatico. Se disattivato, i push compilano soltanto. Actions → Staging → Run workflow su main risolve il digest del tag GHCR già costruito per lo SHA corrente, senza ricompilare. Se manca, verifica il job di build. Limita la scrittura dei tag SHA ai workflow autorizzati.
-- **Lettura per la promozione:** il job select usa le variabili repository `PRODUCTION_NAMESPACE` (uguale a KUBE_NAMESPACE di produzione), `APP_DEPLOYMENT`, `APP_CONTAINER` e il secret `RELEASE_READ_KUBECONFIG` con solo get sui Deployment necessari. La lettura riguarda solo la produzione: non occorre accesso al cluster di staging. Non riutilizzare i kubeconfig di scrittura.
-- **Contratto immagine:** il chart deve esporre `ghcr.io/performingdigital/<app>:sha-<sha>@sha256:<digest>`. Per il confronto usa il Deployment principale di produzione. Estendi i controlli agli altri workload critici. L'esito tecnico non sostituisce la verifica funzionale.
+- **GHCR:** limita la scrittura dell’immagine ai workflow autorizzati. `:main` è un riferimento mobile alla build, non alla produzione. Non usarlo come immagine nei manifest Helm. Non serve accesso Kubernetes per pubblicare la release.
+- **Contratto immagine:** usa `ghcr.io/performingdigital/<app>:sha-<sha>@sha256:<digest>` e mantieni la label OCI `org.opencontainers.image.revision`. Verifica i workload sul cluster dopo il deploy: lo stato salvato da Helm non prova che i pod siano sani.
 
 ## 2. Branch e pull request
 
@@ -81,15 +81,15 @@ La v3 è pubblicata. Prima di adottarla controlla il tag remoto e leggi i tre `a
 
 | Action | Input principali | Risultato |
 |---|---|---|
-| `performingdigital/action-release/build@v3` | `name`, `token` | Push GHCR `sha-<SHA completo>`; output `sha`, `digest` |
-| `performingdigital/action-release/publish@v3` | `name`, `sha`, `digest`, `token`, `bump` opzionale | Tag Git e Docker SemVer, GitHub Release e output `version` |
+| `performingdigital/action-release/build@v3` | `name`, `token` | Tag `sha-<SHA>` e, sui push del commit di main, `main`; output `sha`, `digest` |
+| `performingdigital/action-release/publish@v3` | `name`, `token`, `bump` opzionale; `sha` e `digest` insieme oppure entrambi omessi | Tag Git e GHCR, GitHub Release; output `sha`, `digest`, `version` |
 | `performingdigital/action-release/deploy@v3` | `name`, `sha`, `digest`, `namespace`, `environment`, `kubeconfig`, `dotenvx-private-key` se necessario, `version` | Helm sul digest esistente, senza rebuild |
 
 - **CI:** PR verso la base corretta. Test, analisi statica, lint e compilazione secondo il progetto. Riusa i workflow esistenti; separa i job quando cambiano permessi o responsabilità.
 - **Build:** prepara dipendenze e asset prima della composite action. Evita credenziali nel contesto Docker, nei log e negli artifact. Verifica `.env.*`, `VITE_*` e config compilata: per promuovere tra ambienti servono asset indipendenti dall'ambiente. Il frontend di Financial usa `.env.production` in build: non replicare questa scelta per lo staging. I secret di environment non sono disponibili ai job esterni a quell'environment.
-- **Deploy:** passa SHA e digest come output della stessa build, mai da `latest`. Fai checkout dello SHA selezionato anche per `.deploy/values-<environment>.yaml`, override e dotenvx. Usa `fetch-depth: 0` per il versionamento e credenziali adeguate per Git e GHCR. Separa i permessi di build, cluster e pubblicazione ove possibile.
+- **Deploy:** fai checkout dello SHA selezionato con `fetch-depth: 0` anche per `.deploy/values-<environment>.yaml`, override e dotenvx. Passa versione, SHA e digest come output di publish per la produzione manuale. Produzione diretta: passa SHA e digest espliciti da build a publish e deploy. Non usare tag mobili in Helm.
 - **Concorrenza:** usa lo stesso blocco a livello di workflow per staging e produzione: `concurrency: {group: release, cancel-in-progress: false}`. Includi il rollback nello stesso gruppo. Il gruppo è locale alla repository. I workflow si aspettano in entrambe le direzioni, inclusa la build. Un nuovo run può sostituire quello in attesa; non contare su una coda FIFO. Dopo l’attesa conta l’ultima build riuscita quando parte il job, non quella al clic.
-- **Promozione manuale:** `workflow_dispatch` senza input. Cerca nelle esecuzioni push di staging.yml su main, dalla più recente, il primo job Build riuscito. Fissa SHA del run e digest registrato dallo step Image. Non usare il risultato complessivo del workflow, il tag latest o lo stato di staging: se A è in staging e B è la build riuscita più recente, scegli B anche se il deploy di B è fallito, disabilitato o mai avvenuto. Se B non è stata compilata con successo, scegli la build riuscita precedente. Senza build o con metadati mancanti, fermati. Se il digest è già online non pubblicare. Riusa la stessa coppia per checkout, publish e deploy.
+- **Promozione manuale:** `workflow_dispatch` senza input. Publish legge una sola volta `:main` da GHCR. Il digest è quello del manifest; lo SHA viene dalla label OCI. Se A è in staging e B è l’ultima build riuscita, viene pubblicata B, anche se il suo deploy di staging è stato saltato o è fallito. Se la build B è fallita prima del push, il tag indica ancora A. Se mancano tag o metadati, correggi la build: niente fallback a HEAD. Deploy usa esclusivamente gli output di publish, anche per il checkout.
 - **Versione:** in staging ometti `version` (usa lo SHA); in produzione passa al deploy la versione restituita da publish. `bump` accetta `major`, `minor`, `patch` (default). Non presumere un incremento automatico da Conventional Commits. Il chart espone `APP_RELEASE_VERSION` al container app: verifica che il codice o l'entrypoint la consumi, ad esempio scrivendo `/app/version.txt` a runtime con permessi corretti.
 - **Rollout:** verifica `--atomic`, `--wait`, `--wait-for-jobs`, timeout, readiness e compatibilità delle migrazioni. Helm non ripristina automaticamente il database. App, queue, scheduler, Reverb, worker e cronjob applicativi devono puntare allo stesso digest; i servizi esterni hanno immagini proprie.
 - **Publish:** mai per staging. Solo alla decisione di andare in produzione, prima del deploy. Il tag Git, la GitHub Release e il tag GHCR identificano la stessa versione. Non dedurre la versione online dall’ultima release: verifica ambiente e cluster.
@@ -98,8 +98,8 @@ La v3 è pubblicata. Prima di adottarla controlla il tag remoto e leggi i tre `a
 ### Operazioni quotidiane
 
 - **Sviluppatore:** aggiorna main, crea un branch breve, prepara una PR rilasciabile con test, rischi e istruzioni di verifica. Dopo il merge segui la run corrispondente allo SHA, non semplicemente l'ultima.
-- **Con staging:** verifica su GitHub quale build è riuscita per ultima e se è stata testata. Actions → Production → Run workflow → main → Run workflow. Il deploy di staging è facoltativo e il dispatch non seleziona la build vista al clic. Verifica SHA e digest nel riepilogo.
-- **Se qualcosa fallisce:** build fallita → correggi il codice; staging fallito → indaga prima di autorizzare il rilascio, la build resta selezionabile; select fallito → verifica metadati del job Build, credenziali e produzione; publish fallito → verifica tag e digest prima del retry; deploy fallito → ripeti solo il job fallito se la versione è ancora quella desiderata. Per tornare indietro usa la sezione 5.
+- **Con staging:** verifica in GHCR quale immagine punta a `:main` e se è stata testata. Actions → Production → Run workflow → main → Run workflow. Il riferimento viene risolto quando parte Publish, non al clic. Controlla nel riepilogo versione, SHA e digest.
+- **Se qualcosa fallisce:** build fallita → correggi il codice; staging fallito → indaga prima di autorizzare il rilascio, la build resta selezionabile; publish fallito → controlla il digest di `:main` prima del retry perché può essere cambiato; deploy fallito → ripeti solo il job fallito. Per tornare indietro usa la sezione 5.
 - **Controlli di accettazione:** nessuna release in staging; produzione già allineata → nessun nuovo tag o rollout; staging assente → seleziona l’ultima build riuscita; digest non verificabile → stop; promozione → stesso digest, una versione; retry del deploy → nessuna nuova versione.
 
 ## 4. Verifica del rilascio
@@ -120,7 +120,7 @@ kubectl --context <contesto> -n <namespace> get events --field-selector type=War
 kubectl --context <contesto> -n <namespace> exec deploy/<app> -- head -1 /app/version.txt
 ```
 
-Per tag annotati confronta il commit dereferenziato `^{}` con lo SHA selezionato dal job di promozione (nel dispatch lo SHA del run può essere diverso) o, in produzione diretta, con lo SHA del run e il digest nel messaggio con quello GHCR e dei workload. Distingui digest dell'indice multiarch da quello della piattaforma del pod. Usa `exec` solo se autorizzato e se l'app usa quel file. Verifica pod pronti, restart recenti, eventi e, se disponibile, un health check applicativo. Non stampare secret o interi ambienti.
+Per tag annotati confronta il commit dereferenziato `^{}` con lo SHA restituito da publish (nel dispatch lo SHA del run può essere diverso). Confronta il digest nel messaggio con quello GHCR e dei workload. Distingui digest dell’indice multiarch da quello della piattaforma del pod. Usa `exec` solo se autorizzato e se l’app usa quel file. Verifica pod pronti, restart recenti, eventi e, se disponibile, un health check applicativo. Non stampare secret o interi ambienti.
 
 Riporta versione, SHA, esito e link del run, corrispondenza dei digest, anomalie e controlli non eseguiti. Se manca accesso al cluster non dichiarare verificata la produzione.
 
