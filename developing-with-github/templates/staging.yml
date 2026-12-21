@@ -10,14 +10,12 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
 
 env:
   APP: ${{ vars.APP_NAME }}
 
 jobs:
   build:
-    name: Build
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
@@ -38,10 +36,6 @@ jobs:
           name: ${{ env.APP }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Image ${{ steps.image.outputs.digest }}
-        if: github.event_name == 'push'
-        run: echo "Image published to GHCR"
-
       - uses: docker/login-action@v3
         if: github.event_name == 'workflow_dispatch'
         with:
@@ -53,13 +47,12 @@ jobs:
         run: |
           set -euo pipefail
           image="ghcr.io/performingdigital/${APP:?}:sha-$GITHUB_SHA"
-          digest=$(docker buildx imagetools inspect "$image" | awk '$1 == "Digest:" && !seen++ {print $2}')
+          digest=$(docker buildx imagetools inspect "$image" --format '{{json .}}' | jq -er '.manifest.digest')
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   deploy:
     needs: build
-    name: Stage ${{ needs.build.outputs.digest }}
     if: github.event_name == 'workflow_dispatch' || vars.STAGING_AUTO_DEPLOY == 'true'
     runs-on: ubuntu-latest
     environment: staging

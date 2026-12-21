@@ -1,153 +1,50 @@
 name: Production
-on:
-  workflow_dispatch:
+on: workflow_dispatch
 
 concurrency:
   group: release
   cancel-in-progress: false
 
-permissions:
-  contents: read
-  actions: read
-
-env:
-  APP: ${{ vars.APP_NAME }}
-
 jobs:
-  select:
+  publish:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    outputs:
-      sha: ${{ steps.snapshot.outputs.sha }}
-      digest: ${{ steps.snapshot.outputs.digest }}
-      promote: ${{ steps.snapshot.outputs.promote }}
-    steps:
-      - uses: azure/setup-kubectl@v4
-        with:
-          version: v1.32.3
-      - id: snapshot
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CONFIG: ${{ secrets.RELEASE_READ_KUBECONFIG }}
-          PROD: ${{ vars.PRODUCTION_NAMESPACE }}
-          DEPLOYMENT: ${{ vars.APP_DEPLOYMENT }}
-          CONTAINER: ${{ vars.APP_CONTAINER }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          : "${APP:?}" "${PROD:?}" "${DEPLOYMENT:?}" "${CONTAINER:?}" "${CONFIG:?}"
-          umask 077
-          export KUBECONFIG="$(mktemp)"
-          trap 'rm -f "$KUBECONFIG"' EXIT
-          printf '%s' "$CONFIG" > "$KUBECONFIG"
-          unset CONFIG
-
-          stable_image() {
-            jq -er --arg container "$CONTAINER" '
-              select(.spec.replicas > 0 and
-                .status.observedGeneration == .metadata.generation and
-                .status.replicas == .spec.replicas and
-                .status.updatedReplicas == .spec.replicas and
-                .status.readyReplicas == .spec.replicas and
-                .status.availableReplicas == .spec.replicas)
-              | .spec.template.spec.containers[] | select(.name == $container) | .image'
-          }
-
-          # Only push runs create images. A failed staging deploy does not invalidate a build.
-          api="repos/$GITHUB_REPOSITORY/actions"
-          prefix="ghcr.io/performingdigital/$APP:sha-"
-          page=1
-          digest=''
-          while [[ -z "$digest" ]]; do
-            runs=$(gh api "$api/workflows/staging.yml/runs?branch=main&event=push&per_page=50&page=$page" \
-              --jq '.workflow_runs[] | [.id, .head_sha] | @tsv')
-            [[ -n "$runs" ]] || { echo "::error::No successful main build found"; exit 1; }
-            while read -r run sha; do
-              job=$(gh api "$api/runs/$run/jobs?filter=latest" \
-                --jq '.jobs[] | select(.name == "Build" and .conclusion == "success")')
-              [[ -n "$job" ]] || continue
-              digest=$(jq -er '.steps[] | select(.conclusion == "success" and (.name | startswith("Image sha256:"))) | .name[6:]' <<< "$job")
-              [[ "$sha" =~ ^[a-f0-9]{40}$ && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-              break
-            done <<< "$runs"
-            page=$((page + 1))
-          done
-
-          current=$(kubectl -n "$PROD" get deployment "$DEPLOYMENT" --ignore-not-found -o json)
-          if [[ -n "$current" ]]; then
-            live=$(stable_image <<< "$current")
-            if [[ "$live" == *"@$digest" ]]; then
-              echo 'Already deployed' >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            if [[ "$live" == "$prefix"* ]]; then
-              previous=${live#"$prefix"}
-              previous=${previous%%@*}
-              [[ "$previous" =~ ^[a-f0-9]{40}$ ]]
-              comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$previous...$sha")
-              jq -e '.status == "ahead" or .status == "identical"' <<< "$comparison" >/dev/null
-              echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$previous...$sha" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          else
-            [[ "${{ vars.ALLOW_FIRST_DEPLOY == 'true' }}" == true ]]
-          fi
-          printf 'sha=%s\ndigest=%s\npromote=true\n' "$sha" "$digest" >> "$GITHUB_OUTPUT"
-          printf 'Promoting %s @ %s\n' "$sha" "$digest" >> "$GITHUB_STEP_SUMMARY"
-
-  publish:
-    if: needs.select.outputs.promote == 'true'
-    needs: select
-    runs-on: ubuntu-latest
     permissions:
-      actions: read
       contents: write
       packages: write
     outputs:
+      sha: ${{ steps.release.outputs.sha }}
+      digest: ${{ steps.release.outputs.digest }}
       version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ needs.select.outputs.sha }}
-      - name: Reject retries superseded by a newer production run
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/production.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].run_number // 0')
-          (( latest < GITHUB_RUN_NUMBER ))
       - id: release
         uses: performingdigital/action-release/publish@v3
         with:
-          name: ${{ env.APP }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-          sha: ${{ needs.select.outputs.sha }}
-          digest: ${{ needs.select.outputs.digest }}
+          name: ${{ vars.APP_NAME }}
+          token: ${{ github.token }}
 
   deploy:
-    needs: [select, publish]
+    needs: publish
     runs-on: ubuntu-latest
     environment: production
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.select.outputs.sha }}
+          ref: ${{ needs.publish.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Reject retries superseded by a newer production run
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/production.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].run_number // 0')
-          (( latest < GITHUB_RUN_NUMBER ))
       - uses: performingdigital/action-release/deploy@v3
         with:
-          name: ${{ env.APP }}
+          name: ${{ vars.APP_NAME }}
           namespace: ${{ vars.KUBE_NAMESPACE }}
           environment: production
-          sha: ${{ needs.select.outputs.sha }}
-          digest: ${{ needs.select.outputs.digest }}
+          sha: ${{ needs.publish.outputs.sha }}
+          digest: ${{ needs.publish.outputs.digest }}
           version: ${{ needs.publish.outputs.version }}
           kubeconfig: ${{ secrets.KUBECONFIG }}
           dotenvx-private-key: ${{ secrets.DOTENV_PRIVATE_KEY }}
