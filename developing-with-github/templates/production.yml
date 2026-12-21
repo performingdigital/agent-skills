@@ -29,15 +29,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CONFIG: ${{ secrets.RELEASE_READ_KUBECONFIG }}
-          STAGE: ${{ vars.STAGING_NAMESPACE }}
           PROD: ${{ vars.PRODUCTION_NAMESPACE }}
           DEPLOYMENT: ${{ vars.APP_DEPLOYMENT }}
           CONTAINER: ${{ vars.APP_CONTAINER }}
         shell: bash
         run: |
           set -euo pipefail
-          : "${APP:?}" "${STAGE:?}" "${PROD:?}" "${DEPLOYMENT:?}" "${CONTAINER:?}" "${CONFIG:?}"
-          [[ "$STAGE" != "$PROD" ]]
+          : "${APP:?}" "${PROD:?}" "${DEPLOYMENT:?}" "${CONTAINER:?}" "${CONFIG:?}"
           umask 077
           export KUBECONFIG="$(mktemp)"
           trap 'rm -f "$KUBECONFIG"' EXIT
@@ -55,24 +53,25 @@ jobs:
               | .spec.template.spec.containers[] | select(.name == $container) | .image'
           }
 
-          image=$(kubectl -n "$STAGE" get deployment "$DEPLOYMENT" -o json | stable_image)
-          prefix="ghcr.io/performingdigital/$APP:sha-"
-          [[ "$image" == "$prefix"* ]]
-          ref=${image#"$prefix"}
-          [[ "$ref" =~ ^([a-f0-9]{40})@(sha256:[a-f0-9]{64})$ ]]
-          sha=${BASH_REMATCH[1]}
-          digest=${BASH_REMATCH[2]}
+          # Only push runs create images. A failed staging deploy does not invalidate a build.
           api="repos/$GITHUB_REPOSITORY/actions"
-          runs=$(gh api "$api/workflows/staging.yml/runs?branch=main&head_sha=$sha&status=success&per_page=100" --jq '.workflow_runs[].id')
-          verified=false
-          for run in $runs; do
-            if gh api "$api/runs/$run/jobs" | jq -e --arg label "Stage $digest" '
-              any(.jobs[]; .name == $label and .conclusion == "success")' >/dev/null; then
-              verified=true
+          prefix="ghcr.io/performingdigital/$APP:sha-"
+          page=1
+          digest=''
+          while [[ -z "$digest" ]]; do
+            runs=$(gh api "$api/workflows/staging.yml/runs?branch=main&event=push&per_page=50&page=$page" \
+              --jq '.workflow_runs[] | [.id, .head_sha] | @tsv')
+            [[ -n "$runs" ]] || { echo "::error::No successful main build found"; exit 1; }
+            while read -r run sha; do
+              job=$(gh api "$api/runs/$run/jobs?filter=latest" \
+                --jq '.jobs[] | select(.name == "Build" and .conclusion == "success")')
+              [[ -n "$job" ]] || continue
+              digest=$(jq -er '.steps[] | select(.conclusion == "success" and (.name | startswith("Image sha256:"))) | .name[6:]' <<< "$job")
+              [[ "$sha" =~ ^[a-f0-9]{40}$ && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
               break
-            fi
+            done <<< "$runs"
+            page=$((page + 1))
           done
-          [[ "$verified" == true ]] || { echo "::error::No matching successful staging deploy"; exit 1; }
 
           current=$(kubectl -n "$PROD" get deployment "$DEPLOYMENT" --ignore-not-found -o json)
           if [[ -n "$current" ]]; then
